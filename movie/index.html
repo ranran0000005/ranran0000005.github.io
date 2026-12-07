@@ -26,10 +26,40 @@
         .info-link {
             margin-top: 1rem;
         }
+
+        #movie-choice {
+            color: #222;
+            border: 0;
+            border-radius: 8px;
+            padding: 1.5rem;
+            min-width: 280px;
+        }
+
+        #movie-choice::backdrop {
+            background: rgba(0, 0, 0, 0.75);
+        }
+
+        #movie-choice h2 {
+            margin-top: 0;
+        }
+
+        #movie-choice button {
+            display: block;
+            width: 100%;
+            margin-top: 0.75rem;
+            padding: 0.7rem;
+            cursor: pointer;
+        }
     </style>
 </head>
 <body>
     <h1>《雪中宝藏》 / Treasures of the Snow</h1>
+
+    <dialog id="movie-choice" aria-labelledby="movie-choice-title">
+        <h2 id="movie-choice-title">请选择要播放的视频</h2>
+        <button id="play-snow">Treasures of the Snow（雪中宝藏）</button>
+        <button id="play-pig-farm">Pig Farm（猪场）</button>
+    </dialog>
 
     <!-- 视频播放器 -->
     <video id="movie" controls preload="metadata">
@@ -170,7 +200,7 @@
 
         // discover numbered video segments and per-segment subtitles
         async function discoverSegments(baseName, dir) {
-            const episodes = [];
+            const discoveredEpisodes = [];
             // try index 0..99
             for (let i = 0; i < 100; i++) {
                 const v = `${dir}/${baseName}${i}.mp4`;
@@ -186,41 +216,51 @@
                 if (await urlExists(cnVtt)) trackCandidates.push(cnVtt);
                 else if (await urlExists(cnSrt)) trackCandidates.push(cnSrt);
 
-                episodes.push({ label: `第${i+1}段`, video: v, tracks: trackCandidates });
+                discoveredEpisodes.push({ label: `第${i+1}段`, video: v, tracks: trackCandidates });
             }
-            return episodes;
+            return discoveredEpisodes;
         }
 
-        // try to auto-discover in Treasures_of_the_Snow folder
+        // discover the Snow movie segments
         const discovered = await discoverSegments('Treasures_of_the_Snow', 'Treasures_of_the_Snow');
-        if (discovered && discovered.length > 0) {
+        if (discovered.length > 0) {
             initialEpisodes.push(...discovered);
-        }
-
-        // add the standalone pig_farm video as a selectable episode
-        if (await urlExists('pig_farm.mp4')) {
-            initialEpisodes.push({ label: '猪场 / Pig Farm', video: 'pig_farm.mp4', tracks: [] });
-        }
-
-        // initialize in-memory episodes from discovered segments only (no fallback "original/full")
-        episodes = initialEpisodes.slice();
-
-        // global-splitting is disabled per user request (we rely on per-segment .vtt/.srt files)
-        async function trySplitGlobalSubtitleIfPresent() { return; }
-        await trySplitGlobalSubtitleIfPresent();
-
-        populateSelect();
-        // if episodes discovered, enable selector and load first; otherwise disable selector
-        const addBtn = document.getElementById('addEpisodeBtn');
-        if (episodes.length > 0) {
-            select.disabled = false;
-            addBtn.disabled = false;
-            select.value = 0;
-            loadEpisode(0);
         } else {
-            select.disabled = true;
-            addBtn.disabled = false;
+            // Keep the Snow choice available even if automatic discovery is unavailable.
+            initialEpisodes.push({
+                label: 'Treasures of the Snow',
+                video: 'Treasures_of_the_Snow/Treasures_of_the_Snow0.mp4',
+                tracks: [
+                    'Treasures_of_the_Snow/Treasures_of_the_Snow.vtt',
+                    'Treasures_of_the_Snow/Treasures_of_the_Snow_cn.vtt'
+                ]
+            });
         }
+
+        // pig_farm.mp4 is in the same folder as this page; include it directly.
+        initialEpisodes.push({ label: 'Pig Farm（猪场）', video: 'pig_farm.mp4', tracks: [] });
+        episodes = initialEpisodes.slice();
+        populateSelect();
+
+        const addBtn = document.getElementById('addEpisodeBtn');
+        select.disabled = false;
+        addBtn.disabled = false;
+
+        // Show a choice dialog immediately on page load and load the selected movie.
+        const choiceDialog = document.getElementById('movie-choice');
+        const snowIndex = episodes.findIndex(ep => ep.video.startsWith('Treasures_of_the_Snow/'));
+        const pigIndex = episodes.findIndex(ep => ep.video === 'pig_farm.mp4');
+        document.getElementById('play-snow').addEventListener('click', () => {
+            select.value = snowIndex;
+            loadEpisode(snowIndex);
+            choiceDialog.close();
+        });
+        document.getElementById('play-pig-farm').addEventListener('click', () => {
+            select.value = pigIndex;
+            loadEpisode(pigIndex);
+            choiceDialog.close();
+        });
+        choiceDialog.showModal();
     });
     </script>
 </body>
