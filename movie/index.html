@@ -197,6 +197,11 @@
             initialEpisodes.push(...discovered);
         }
 
+        // add the standalone pig_farm video as a selectable episode
+        if (await urlExists('pig_farm.mp4')) {
+            initialEpisodes.push({ label: '猪场 / Pig Farm', video: 'pig_farm.mp4', tracks: [] });
+        }
+
         // initialize in-memory episodes from discovered segments only (no fallback "original/full")
         episodes = initialEpisodes.slice();
 
