@@ -1844,7 +1844,8 @@ function makePlayer(conf){
     mesh:c.mesh,wheels:c.wheels,blob:blob,paints:c.paints,
     px:conf.x,pz:conf.z,heading:conf.h,speed:0,carY:0,vy:0,drowned:false,
     kbThrottle:0,kbBrake:0,steerKey:0,L:0,R:0,touchL:0,touchR:0,gear:1,rpm:0.1,offroad:false,
-    lap:{lapCount:0,bestLap:null,trackIdx:0,prevProg:0,net:0,curLapStart:0,anchor:0},slip:0,dir:conf.h,hb:false
+    lap:{lapCount:0,bestLap:null,trackIdx:0,prevProg:0,net:0,curLapStart:0,anchor:0},slip:0,dir:conf.h,hb:false,
+    steer:0,spin:0,slide:0,pitch:0,roll:0,mu:MU_ROAD
   };
 }
 
@@ -1945,6 +1946,15 @@ const BRAKE_POW=34;
 const REVERSE=7;
 const MAX_TURN=1.75;
 const TURN_SOFT=0.048;
+/* 拟真动力/轮胎参数 */
+const G0=9.81;
+const MU_ROAD=1.30, MU_GRAVEL=0.62, MU_GRASS=0.30;   // 沥青 / 砂石缓冲区 / 草地
+const A_TORQUE=12.6;      // 恒扭矩区最大加速度 m/s²（≈0-100 2.5s）
+const A_POWER=560;        // 恒功率区：a = A_POWER / v（功率 / 车重）
+const V_BASE=13.0;        // 基速 ≈47 km/h，之上进入恒功率区
+const REGEN=1.9;          // 松电门动能回收减速度
+const DRAG_K=0.00090;     // 风阻（≈6.7 m/s² @ 310 km/h，与电机功率相抵=极速）
+const BRAKE_DEC=15.5;     // 最大刹车减速度
 const GEAR_TOP=[0,13,24,37,51,66,77,86];
 const GEAR_ACC=[0,1.25,1.12,1.0,0.9,0.82,0.74,0.66];
 
@@ -1956,6 +1966,7 @@ function resetPlayer(p){
   p.px=p.sx;p.pz=p.sz;p.heading=p.sh;p.speed=0;
   p.kbThrottle=0;p.kbBrake=0;p.steerKey=0;
   p.carY=0;p.vy=0;p.drowned=false;p.gear=1;p.slip=0;p.dir=p.heading;p.hb=false;
+  p.steer=0;p.spin=0;p.slide=0;p.pitch=0;p.roll=0;p.mu=MU_ROAD;
   if(gameMode==='solo'){touchL=0;touchR=0;mouseL=false;mouseR=false;drownEl.classList.remove('show');}
   resetLapTimer(p,performance.now());
   if(gameMode==='duo')updateLead();
@@ -2034,45 +2045,87 @@ function updateCar(p,dt,now){
     L=wLv;R=wRv;
   }
   p.L=L;p.R=R;
-  const vTarget=(L+R)/2*MAX_SPEED;
-  const dv=vTarget-p.speed;
-  let alim=ENGINE*GEAR_ACC[p.gear];
-  if(p.speed>0&&vTarget<=0)alim=BRAKE_POW;
-  if(p.speed<0&&vTarget>=0)alim=BRAKE_POW;
-  p.speed+=clamp(dv,-alim*dt,alim*dt);
+  const thr=(L+R)/2;                                  // -1..1 驱动需求（含差速/内轮减扭）
+  const braking=p.ctl.brake();
+
+  // ---- 地面材质：沥青 / 砂石缓冲区 / 草地 ----
+  const idx=progressIndex(p.px,p.pz,p.lap.trackIdx);
+  const lat=Math.hypot(p.px-lapPts[idx][0],p.pz-lapPts[idx][1]);
+  p.offroad=lat>HW+1.2;
+  const mu=lat<=HW+1.0?MU_ROAD:(lat<=HW+8?MU_GRAVEL:MU_GRASS);
+  p.mu=mu;const muG=mu*G0;const vAbs=Math.abs(p.speed);
+
+  // ---- 电机外特性：恒扭矩区(0~基速) → 恒功率区(扭矩随转速反比衰减) ----
+  const aMotor=Math.min(A_TORQUE,A_POWER/Math.max(V_BASE,vAbs));      // 恒扭矩→恒功率
+  let a;
+  if(thr>0.02){
+    a=thr*aMotor;
+    const gripMax=muG*0.98;
+    if(a>gripMax){p.spin=(a-gripMax)/Math.max(1,gripMax);a=gripMax;}   // 需求超抓地 → 轮胎打滑
+    else p.spin*=Math.exp(-6*dt);
+  }else if(thr<-0.02){
+    a=thr*Math.min(5.5,muG*0.8);                      // 倒车
+    p.spin*=Math.exp(-6*dt);
+  }else{
+    a=-(REGEN+DRAG_K*p.speed*p.speed)*Math.sign(p.speed)*(vAbs>0.6?1:0);  // 松电门：动能回收+风阻
+    p.spin*=Math.exp(-6*dt);
+  }
+  if(braking&&p.speed>0.3)a=Math.min(a,-Math.min(BRAKE_DEC,muG*1.15));   // 刹车（含 ABS：不超抓地）
+  p.speed+=a*dt;
   if(p.speed>MAX_SPEED)p.speed=MAX_SPEED;
   if(p.speed<-10)p.speed=-10;
+  if(Math.abs(p.speed)<0.02&&thr===0&&!braking)p.speed=0;
   updateGear(p);
+
+  // ---- 转向：输入阻尼 + 自动回正 + 随速限角 + 侧向抓地极限 ----
+  const steerTarget=p.steerKey;
+  const steerRate=steerTarget!==0?3.6:6.0;             // 打方向有过渡，松手自动回正
+  p.steer+=((steerTarget-p.steer)*Math.min(1,steerRate*dt));
+  const speedAbs=Math.abs(p.speed);
+  const maxAng=MAX_TURN/(1+speedAbs*TURN_SOFT);        // 速度越高有效转角越小
   const hb=(p.ctl.handbrake?p.ctl.handbrake():false)&&p.speed>3.5;
   p.hb=hb;
-  let turn=(R-L)*(MAX_TURN/(1+Math.abs(p.speed)*TURN_SOFT));
-  if(hb)turn*=2.0;                                   // 后轮抱死：车头转得更快
+  let turn=-p.steer*maxAng*(hb?1.9:1);   // 与差速方向一致：D 右转 / A 左转
+  const latCap=muG*(hb?1.6:0.95);
+  const need=Math.abs(turn)*speedAbs;
+  if(need>latCap){                                     // 超出侧向抓地：推头，实际转角被吃掉
+    const k=latCap/Math.max(1e-6,need);
+    turn*=k;p.slide=1-k;
+  }else p.slide*=Math.exp(-4*dt);
   p.heading+=turn*dt;
-  // 抓地力模型：车头朝向 p.heading 与真实行进方向 p.dir 分离，差值就是滑移角
+
+  // ---- 行进方向滞后（滑移角）----
   let grip;
   if(hb){
-    const f=Math.min(1,p.speed/40);
-    grip=0.28+f*0.40;                                 // 手刹：抓地力骤降，行进方向几乎跟不上车头
-    p.speed*=Math.exp(-0.42*dt);
+    const f=Math.min(1,speedAbs/40);
+    grip=0.28+f*0.40;
+    p.speed*=Math.exp(-0.42*dt);                        // 手刹轻微拖速
   }else{
-    grip=9.5*(1-0.45*Math.min(1,p.speed/90));         // 正常：约 0.1s 内咬住地面
+    grip=9.5*(1-0.45*Math.min(1,speedAbs/90));
   }
-  if(p.speed<4)grip=14;
+  grip*=mu/MU_ROAD;                                    // 低附着路面更滑
+  if(p.slide>0.02)grip*=Math.max(0.25,1-p.slide);
+  if(Math.abs(p.speed)<4)grip=14;
   let d=p.heading-p.dir;d=Math.atan2(Math.sin(d),Math.cos(d));
   p.dir+=d*Math.min(1,grip*dt);
   let lag=p.heading-p.dir;lag=Math.atan2(Math.sin(lag),Math.cos(lag));
   if(Math.abs(lag)>0.85)p.dir=p.heading-Math.sign(lag)*0.85;   // 最大滑移角约 49°
   p.slip=Math.atan2(Math.sin(p.heading-p.dir),Math.cos(p.heading-p.dir));
+
+  // ---- 车身姿态（视觉）：加速抬头、刹车点头、过弯侧倾 ----
+  const latAcc=turn*speedAbs;
+  const tPitch=clamp(-a*0.0085,-0.055,0.055);
+  const tRoll=clamp(-latAcc*0.0042,-0.06,0.06);
+  p.pitch+=(tPitch-p.pitch)*Math.min(1,7*dt);
+  p.roll+=(tRoll-p.roll)*Math.min(1,7*dt);
+
   p.px+=Math.sin(p.dir)*p.speed*dt;
   p.pz+=Math.cos(p.dir)*p.speed*dt;
 
-  // 出界（草地）阻力：越跑越慢，逼你回赛道
-  const idx=progressIndex(p.px,p.pz,p.lap.trackIdx);
-  const lat=Math.hypot(p.px-lapPts[idx][0],p.pz-lapPts[idx][1]);
-  p.offroad=lat>HW+1.2;
+  // 出界（草地/砂石）额外阻力：越跑越慢，逼你回赛道
   if(p.offroad&&Math.abs(p.speed)>2){
-    p.speed*=Math.exp(-1.15*dt);
-    if(Math.abs(p.speed)>MAX_SPEED*0.55)p.speed=Math.sign(p.speed)*MAX_SPEED*0.55;
+    p.speed*=Math.exp(-(mu<MU_GRAVEL?1.6:0.45)*dt);
+    if(mu<MU_GRAVEL&&Math.abs(p.speed)>MAX_SPEED*0.5)p.speed=Math.sign(p.speed)*MAX_SPEED*0.5;
   }
 
   // 落湖
@@ -2089,9 +2142,10 @@ function updateCar(p,dt,now){
     p.carY-=1.8*dt;p.speed=0;
   }
   p.mesh.position.set(p.px,p.carY,p.pz);
-  p.mesh.rotation.y=p.heading;
+  p.mesh.rotation.order='YXZ';
+  p.mesh.rotation.set(p.pitch,p.heading,p.roll);      // 偏航 + 俯仰 + 侧倾
   if(!hb){
-    const spin=p.speed*dt/0.52;
+    const spin=p.speed*(1+0.9*(p.spin||0))*dt/0.52;
     for(let i=0;i<p.wheels.length;i++)p.wheels[i].spin.rotation.x+=spin;
   }
   p.blob.position.set(p.px,p.carY,p.pz);
